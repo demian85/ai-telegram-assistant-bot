@@ -15,6 +15,7 @@ export interface TelegramContext<U extends Update = Update> extends Context<U> {
   chatType: 'private' | 'group'
   chatScope: string
   isMention: boolean
+  requestState?: 'pending' | 'expired' | 'sending'
   parsedMessageText?: string
 }
 

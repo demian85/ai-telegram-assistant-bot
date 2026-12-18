@@ -5,6 +5,7 @@ import {
   type RichMessageClient,
 } from './send-rich-message.js'
 import { sendTelegramMessage } from './send-message.js'
+import { handleUpdateError, requestExpired } from './update-timeout.js'
 import { message } from 'telegraf/filters'
 import type { ChatOpenAI } from '@langchain/openai'
 import type { Redis } from 'ioredis'
@@ -180,29 +181,7 @@ export class Bot {
     this.bot =
       dependencies.telegraf ??
       new Telegraf<TelegramContext>(process.env.TELEGRAM_BOT_TOKEN!)
-    this.bot.catch(async (error, ctx) => {
-      if (!(error instanceof Error) || error.name !== 'TimeoutError') {
-        throw error
-      }
-      logger.error(
-        { err: error, updateId: ctx.update.update_id },
-        'Telegram update timed out'
-      )
-      if (
-        !this.shouldInvokeAgent(ctx) &&
-        !this.getMessageEntities(ctx).some(
-          (entity) => entity.type === 'bot_command' && entity.offset === 0
-        )
-      )
-        return
-      try {
-        await ctx.reply(
-          'Sorry, that request took too long. Please try a narrower request.'
-        )
-      } catch (err) {
-        logger.error({ err }, 'Failed to send timeout reply')
-      }
-    })
+    this.bot.catch(handleUpdateError)
     this.richMessageApi =
       dependencies.richMessageApi ??
       new Api(process.env.TELEGRAM_BOT_TOKEN ?? '')
@@ -238,10 +217,12 @@ export class Bot {
 
     this.bot.use(async (ctx, next) => {
       const reply = ctx.reply.bind(ctx)
-      ctx.reply = (text, extra) =>
-        typeof text === 'string'
+      ctx.reply = (text, extra) => {
+        if (ctx.requestState === 'pending') ctx.requestState = 'sending'
+        return typeof text === 'string'
           ? sendTelegramMessage(reply, text, extra)
           : reply(text, extra)
+      }
       const scope = getContextChatScope(ctx)
 
       if (!scope) {
@@ -754,11 +735,15 @@ export class Bot {
     }
 
     this.bot.start(async (ctx) => {
+      ctx.requestState = 'pending'
       await ctx.reply(await this.buildStartMessage(ctx))
     })
 
     Object.entries(commands).forEach(([cmd, handler]) => {
-      this.bot.command(cmd, handler)
+      this.bot.command(cmd, (ctx) => {
+        ctx.requestState = 'pending'
+        return handler(ctx)
+      })
     })
   }
 
@@ -769,7 +754,7 @@ export class Bot {
 
     const normalizedMessage = await this.normalizeIncomingMessage(ctx)
 
-    if (!normalizedMessage) {
+    if (!normalizedMessage || requestExpired(ctx)) {
       return
     }
 
@@ -797,6 +782,7 @@ export class Bot {
     )
 
     try {
+      if (ctx.requestState !== 'pending') return
       const response = await this.agentService.invokeLive(
         ctx.chatScope,
         normalizedMessage,
@@ -804,15 +790,13 @@ export class Bot {
       )
       await this.replyWithAgentMarkdown(ctx, response)
     } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError') throw error
+      if (requestExpired(ctx)) return
       logger.error(
         { err: error, chatScope: ctx.chatScope },
         'Agent completion error'
       )
-      await ctx.reply(
-        error instanceof Error && error.name === 'TimeoutError'
-          ? 'Sorry, that request took too long. Please try a narrower request.'
-          : 'Sorry, I encountered an error. Please try again.'
-      )
+      await ctx.reply('Sorry, I encountered an error. Please try again.')
     }
   }
 
@@ -820,6 +804,8 @@ export class Bot {
     ctx: TelegramContext,
     text: string
   ): Promise<void> {
+    if (requestExpired(ctx)) return
+    ctx.requestState = 'sending'
     await sendRichMarkdown(
       (content) =>
         this.richMessageApi.sendRichMessage(
@@ -1004,6 +990,7 @@ export class Bot {
 
     const text = ctx.parsedMessageText?.trim() ?? ''
     const shouldInvoke = this.shouldInvokeAgent(ctx)
+    if (shouldInvoke) ctx.requestState = 'pending'
     const replyContext = shouldInvoke ? this.getReplyContext(ctx) : undefined
     const input: NormalizedTelegramIngress = {
       text,
