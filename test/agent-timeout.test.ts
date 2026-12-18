@@ -1,9 +1,73 @@
 import { ChatOpenAI } from '@langchain/openai'
 import { afterEach, expect, test, vi } from 'vitest'
 import { AgentService } from '../src/lib/agent/index.js'
+import { MemoryManager, SummaryStore } from '../src/lib/memory/index.js'
 import { InMemoryRedis } from './test-helpers.js'
 
 afterEach(() => vi.restoreAllMocks())
+
+test.each(['finish', 'clear'] as const)(
+  'a slow group summary runs once without blocking passive or addressed messages (%s)',
+  async (action) => {
+    const redis = new InMemoryRedis()
+    const summaries = new SummaryStore(redis.asRedis())
+    const chatId = 'group:-100'
+    const pending = Promise.withResolvers<{ content: string }>()
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    const invoke = vi.fn((_input, options) => {
+      started.resolve(options.signal)
+      return pending.promise
+    })
+    const memory = new MemoryManager(
+      redis.asRedis(),
+      { invoke } as never,
+      '{{period}}'
+    )
+    for (let i = 0; i < 4; i++)
+      await redis.lpush(
+        'conversation:' + chatId,
+        JSON.stringify({
+          role: 'user',
+          content: 'previous',
+          timestamp: Date.now() - 1,
+        })
+      )
+
+    const add = (content: string, signal?: AbortSignal) =>
+      memory.addMessage(
+        chatId,
+        { role: 'user', content, timestamp: Date.now() },
+        signal
+      )
+    const deadline = new AbortController()
+    const persisted = vi.fn()
+    const writes = Promise.all([
+      add('question', deadline.signal),
+      add('ordinary chat'),
+    ]).then(persisted)
+    const signal = await started.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    try {
+      expect(invoke).toHaveBeenCalledOnce()
+      expect(persisted).toHaveBeenCalledOnce()
+      expect(await memory.getConversationHistory(chatId)).toHaveLength(6)
+      deadline.abort()
+      expect(signal?.aborted).toBe(false)
+      if (action === 'clear') {
+        await memory.clearHistory(chatId)
+        expect(signal?.aborted).toBe(true)
+      }
+    } finally {
+      pending.resolve({ content: 'daily' })
+      await writes
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const daily = await summaries.getSummaries(chatId, 'daily')
+    expect(daily.map((entry) => entry.summary)).toEqual(
+      action === 'clear' ? [] : ['daily']
+    )
+  }
+)
 
 test('returns the persisted answer when it is the fifth history message instead of timing out in a post-write summary', async () => {
   const controller = new AbortController()
