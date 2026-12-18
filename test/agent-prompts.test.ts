@@ -157,6 +157,10 @@ test('uses configured summary instructions and variables when persisted messages
     clock.mockReturnValue(now - 4 + index)
     await agent.persistUserMessage('group:-1', { text })
   }
+  const store = new SummaryStore(redis.asRedis())
+  await vi.waitFor(async () => {
+    expect(await store.getSummaries('group:-1', 'daily')).toHaveLength(1)
+  })
   // Then the provider receives configured instructions separately from literal transcript data.
   expect(requests).toHaveLength(1)
   const messages = requests[0]?.messages ?? []
@@ -171,10 +175,7 @@ test('uses configured summary instructions and variables when persisted messages
   expect(messages[1]?.content).toBe(
     input.map((text) => `user: ${text}`).join('\n\n')
   )
-  const summaries = await new SummaryStore(redis.asRedis()).getSummaries(
-    'group:-1',
-    'daily'
-  )
+  const summaries = await store.getSummaries('group:-1', 'daily')
   expect(summaries.map((summary) => summary.summary)).toEqual([
     'recorded-result',
   ])

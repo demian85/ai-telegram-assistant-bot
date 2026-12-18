@@ -4,6 +4,7 @@ import {
   type ConversationMessage,
 } from '../redis/conversation-store.js'
 import { SummaryStore } from './summary-store.js'
+import { GroupSummaries } from './group-summaries.js'
 import { Summarizer } from './summarizer.js'
 import type {
   MemoryConfig,
@@ -14,6 +15,7 @@ import { defaultMemoryConfig } from './types.js'
 import type { ChatOpenAI } from '@langchain/openai'
 
 export class MemoryManager {
+  private readonly groupSummaries = new GroupSummaries()
   private readonly conversationStore: ConversationStore
   private readonly summaryStore: SummaryStore
   private readonly summarizer: Summarizer
@@ -38,8 +40,14 @@ export class MemoryManager {
   ): Promise<void> {
     signal?.throwIfAborted()
     await this.conversationStore.addMessage(chatId, message)
-    if (message.role !== 'assistant')
+    if (message.role === 'assistant') return
+    if (chatId.startsWith('group:')) {
+      void this.groupSummaries.schedule(chatId, (summarySignal) =>
+        this.checkAndGenerateSummaries(chatId, summarySignal)
+      )
+    } else {
       await this.checkAndGenerateSummaries(chatId, signal)
+    }
   }
 
   async getConversationHistory(
@@ -79,9 +87,9 @@ export class MemoryManager {
     signal?.throwIfAborted()
     await this.checkAndGenerateDaily(chatId, now, signal)
     signal?.throwIfAborted()
-    await this.checkAndGenerateWeekly(chatId, now)
+    await this.checkAndGenerateWeekly(chatId, now, signal)
     signal?.throwIfAborted()
-    await this.checkAndGenerateMonthly(chatId, now)
+    await this.checkAndGenerateMonthly(chatId, now, signal)
   }
 
   private async checkAndGenerateDaily(
@@ -113,12 +121,14 @@ export class MemoryManager {
       signal
     )
 
+    signal?.throwIfAborted()
     await this.summaryStore.saveSummary(summary)
   }
 
   private async checkAndGenerateWeekly(
     chatId: string,
-    now: number
+    now: number,
+    signal?: AbortSignal
   ): Promise<void> {
     const shouldGenerate = await this.summaryStore.shouldGenerateSummary(
       chatId,
@@ -149,12 +159,14 @@ export class MemoryManager {
       now
     )
 
+    signal?.throwIfAborted()
     await this.summaryStore.saveSummary(summary)
   }
 
   private async checkAndGenerateMonthly(
     chatId: string,
-    now: number
+    now: number,
+    signal?: AbortSignal
   ): Promise<void> {
     const shouldGenerate = await this.summaryStore.shouldGenerateSummary(
       chatId,
@@ -188,6 +200,7 @@ export class MemoryManager {
       now
     )
 
+    signal?.throwIfAborted()
     await this.summaryStore.saveSummary(summary)
   }
 
@@ -236,6 +249,7 @@ export class MemoryManager {
   }
 
   async clearHistory(chatId: string): Promise<void> {
+    this.groupSummaries.cancel(chatId)
     await Promise.all([
       this.conversationStore.clearHistory(chatId),
       this.summaryStore.clearSummaries(chatId),
